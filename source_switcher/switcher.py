@@ -35,16 +35,9 @@ def remap_param_fields(param_fields: Dict[str, List[Dict[str, Any]]], field_mapp
         new_fields = []
         for field in fields:
             field_copy = deepcopy(field)
-            field_id = field_copy.get("id")
-            if isinstance(field_id, int):
-                new_field_id = field_mapping.get(field_id, field_id)
-                field_copy["id"] = new_field_id
-            # Also remap table_id if needed
-            table_id = field_copy.get("table_id")
-            if isinstance(table_id, int):
-                # Assuming table_id is mapped similarly, but we might need a table mapping
-                # For now, keep as is since tables are remapped in queries
-                pass
+            fid = field_copy.get("id")
+            if isinstance(fid, int):
+                field_copy["id"] = field_mapping.get(fid, fid)
             new_fields.append(field_copy)
         new_param_fields[param_id] = new_fields
     return new_param_fields
@@ -72,12 +65,10 @@ class MetadataIndex:
 def extract_used_field_ids(card: Dict[str, Any]) -> List[int]:
     dataset_query = card.get("dataset_query") or {}
     query = dataset_query.get("query") or {}
-
     used: List[int] = []
 
     def visit(node: Any):
         if isinstance(node, dict):
-            # Look for field refs like ["field", field_id, opts]
             if node.get("field") is not None and isinstance(node.get("field"), list):
                 arr = node.get("field")
                 if len(arr) >= 2 and isinstance(arr[1], int):
@@ -85,15 +76,12 @@ def extract_used_field_ids(card: Dict[str, Any]) -> List[int]:
             for v in node.values():
                 visit(v)
         elif isinstance(node, list):
-            # MBQL expressions, e.g., ["field", 123, {...}] inside arrays
             if len(node) >= 2 and node[0] == "field" and isinstance(node[1], int):
                 used.append(node[1])
             for v in node:
                 visit(v)
 
     visit(query)
-
-    # Deduplicate
     return sorted(set(used))
 
 
@@ -120,7 +108,7 @@ def build_table_id_to_path(db_meta: Dict[str, Any]) -> Dict[int, Tuple[Optional[
 
 
 def collect_source_field_ids(dataset_query: Dict[str, Any]) -> List[int]:
-    # Traverse the query object to gather any integers referenced under the key 'source-field'
+    """Gather ints referenced under 'source-field' in MBQL."""
     ids: List[int] = []
     query = (dataset_query or {}).get("query") or {}
 
@@ -155,7 +143,7 @@ def transform_dataset_query(
         if target_field:
             path_to_target_field_id[path] = target_field["id"]
 
-    # Map top-level source table if present and we can resolve it
+    # Map top-level source table if present
     query_obj = dq.get("query") or {}
     if source_table_id_to_path and isinstance(query_obj.get("source-table"), int):
         src_tid = query_obj.get("source-table")
@@ -166,7 +154,7 @@ def transform_dataset_query(
                 query_obj["source-table"] = tgt_table.get("id")
                 dq["query"] = query_obj
 
-    # Build a direct mapping: source_field_id -> target_field_id for quick lookups
+    # Direct mapping: source_field_id -> target_field_id
     source_field_id_to_target: Dict[int, int] = {}
     for fid, path in source_paths.items():
         tgt_field = target_index.find_field(*path)
@@ -175,12 +163,10 @@ def transform_dataset_query(
 
     def replace(node: Any) -> Any:
         if isinstance(node, list):
-            # Field reference shape: ["field", field_id, opts]
             if len(node) >= 2 and node[0] == "field" and isinstance(node[1], int):
                 fid = node[1]
                 path = source_paths.get(fid)
                 if path and path in path_to_target_field_id:
-                    # Also transform the trailing elements (e.g., options dict with source-field)
                     transformed_tail = [replace(v) for v in node[2:]]
                     return ["field", path_to_target_field_id[path]] + transformed_tail
             return [replace(v) for v in node]
@@ -210,7 +196,6 @@ def switch_question(
     # 1) Duplicate the question to preserve original
     original_card = client.fetch_card(question_id)
     cloned_card = client.duplicate_card(question_id)
-
     print(f"[cyan]Cloned original question to ID {cloned_card['id']}")
 
     # 2) Build metadata indices
@@ -221,7 +206,6 @@ def switch_question(
 
     # 3) Extract used field IDs
     used_field_ids = extract_used_field_ids(original_card)
-    # Also include any 'source-field' references in MBQL option objects
     extra_source_field_ids = collect_source_field_ids(original_card.get("dataset_query"))
     all_field_ids = sorted(set(used_field_ids + extra_source_field_ids))
     id_to_path = build_field_path_map(client, all_field_ids)
@@ -248,19 +232,38 @@ def switch_question(
         "visualization_settings": original_card.get("visualization_settings") or {},
     }
 
-    # Determine destination collection. For root, omit the key; otherwise pass numeric ID
-    if collection_id is None:
-        dest_collection = original_card.get("collection_id")
-    elif collection_id == "root":
-        dest_collection = None
+    # Destination collection: if explicit int provided, use it; otherwise preserve original.
+    if isinstance(collection_id, int) and collection_id > 0:
+        payload["collection_id"] = collection_id
     else:
-        dest_collection = collection_id
-
-    if dest_collection is not None:
-        payload["collection_id"] = dest_collection
+        ocid = original_card.get("collection_id")
+        if isinstance(ocid, int) and ocid > 0:
+            payload["collection_id"] = ocid
 
     new_card = client.create_card(payload)
     return new_card
+
+
+def _clean_dashcard_for_update(dc: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Return a new dict with only allowed dashcard keys.
+    Must include a unique 'id' (negative for new cards) to satisfy validator.
+    Drop keys whose values are None.
+    """
+    allowed = {
+        "id", "card_id", "row", "col", "size_x", "size_y",
+        "dashboard_tab_id", "parameter_mappings", "series",
+        "inline_parameters", "visualization_settings", "action_id",
+    }
+    out: Dict[str, Any] = {}
+    for k in allowed:
+        if k in dc and dc[k] is not None:
+            out[k] = dc[k]
+    out.setdefault("series", [])
+    out.setdefault("inline_parameters", [])
+    out.setdefault("parameter_mappings", [])
+    out.setdefault("visualization_settings", {})
+    return out
 
 
 def switch_dashboard(
@@ -280,11 +283,10 @@ def switch_dashboard(
     tgt_meta = client.list_tables(target_db_id)
     target_index = MetadataIndex(tgt_meta)
 
-    # 3) Collect all field IDs from parameter_mappings across dashcards and param_fields
+    # 3) Collect field IDs from parameter_mappings and param_fields
     all_field_ids: List[int] = []
-    original_param_fields = original_dashboard.get("param_fields", {})
+    original_param_fields = original_dashboard.get("param_fields", {}) or {}
 
-    # From dashcard parameter_mappings
     for dashcard in original_dashboard.get("dashcards", []):
         for pm in dashcard.get("parameter_mappings", []):
             target = pm.get("target")
@@ -293,15 +295,13 @@ def switch_dashboard(
                 if isinstance(dimension, list) and len(dimension) >= 3 and dimension[0] == "field" and isinstance(dimension[1], int):
                     all_field_ids.append(dimension[1])
 
-    # From param_fields
     for fields in original_param_fields.values():
         for field in fields:
-            field_id = field.get("id")
-            if isinstance(field_id, int):
-                all_field_ids.append(field_id)
+            fid = field.get("id")
+            if isinstance(fid, int):
+                all_field_ids.append(fid)
 
-    # Build field path map for remapping
-    field_mapping = {}
+    field_mapping: Dict[int, int] = {}
     if all_field_ids:
         id_to_path = build_field_path_map(client, all_field_ids)
         for fid, path in id_to_path.items():
@@ -309,17 +309,11 @@ def switch_dashboard(
             if tgt_field:
                 field_mapping[fid] = tgt_field["id"]
 
-    # 3.5) Build tab ID mapping (generate new IDs for tabs)
-    original_tabs = original_dashboard.get("tabs", [])
-    tab_id_mapping: Dict[int, str] = {}
-    new_tabs = []
+    # Snapshot tabs to recreate
+    original_tabs = original_dashboard.get("tabs", []) or []
+    old_tab_key: List[Tuple[int, str, int]] = []
     for tab in original_tabs:
-        old_id = tab.get("id")
-        new_id = generate_param_id()
-        tab_id_mapping[old_id] = new_id
-        new_tab = deepcopy(tab)
-        new_tab["id"] = new_id
-        new_tabs.append(new_tab)
+        old_tab_key.append((tab.get("id"), tab.get("name"), tab.get("position", 0)))
 
     # 4) Switch each question in dashcards
     card_id_mapping: Dict[int, int] = {}
@@ -338,78 +332,105 @@ def switch_dashboard(
                 card_id_mapping[card_id] = new_card["id"]
 
     if dry_run:
-        print("[yellow]Dry-run: would create new dashboard with switched cards")
+        print("[yellow]Dry-run: would create new dashboard with switched cards and tabs")
         return {"id": None}
 
-    # 5) Create new dashboard
+    # 5) Create new (empty) dashboard
     dashboard_payload = {
         "name": f"{original_dashboard.get('name')} (switched to DB {target_db_id})",
         "description": original_dashboard.get("description"),
     }
-    if collection_id is not None:
+    if isinstance(collection_id, int) and collection_id > 0:
         dashboard_payload["collection_id"] = collection_id
 
     new_dashboard = client.create_dashboard(dashboard_payload)
 
-    # 6) Prepare updated dashcards and parameters
-    original_parameters = original_dashboard.get("parameters", [])
-    param_id_mapping: Dict[str, str] = {}
-    new_parameters = []
-    new_param_fields = {}
+    # 6) First PUT to create tabs using negative IDs (-2, -3, ...)
+    new_tabs: List[Dict[str, Any]] = []
+    next_neg_tab = -2
+    for _, name, position in old_tab_key:
+        new_tabs.append({"id": next_neg_tab, "name": name, "position": position})
+        next_neg_tab -= 1
 
-    # Generate new IDs for parameters and build mappings
+    if new_tabs:
+        client.update_dashboard(new_dashboard["id"], {"tabs": new_tabs})
+
+    # Re-fetch to get real tab IDs
+    fresh = client.fetch_dashboard(new_dashboard["id"])
+    assigned_tabs = fresh.get("tabs", []) or []
+    lookup = {(t.get("name"), t.get("position", 0)): t.get("id") for t in assigned_tabs}
+
+    tab_id_mapping: Dict[int, int] = {}
+    for old_id, name, position in old_tab_key:
+        new_int_id = lookup.get((name, position))
+        if new_int_id is not None and old_id is not None:
+            tab_id_mapping[old_id] = new_int_id
+
+    # 7) Prepare parameters
+    original_parameters = original_dashboard.get("parameters", []) or []
+    param_id_mapping: Dict[str, str] = {}
+    new_parameters: List[Dict[str, Any]] = []
+    new_param_fields: Dict[str, List[Dict[str, Any]]] = {}
+
     for param in original_parameters:
         old_id = param.get("id")
         new_id = generate_param_id()
         param_id_mapping[old_id] = new_id
-        param_copy = deepcopy(param)
-        param_copy["id"] = new_id
-        new_parameters.append(param_copy)
+        p = deepcopy(param)
+        p["id"] = new_id
+        new_parameters.append(p)
 
-    # Remap param_fields
     if original_param_fields:
         remapped_param_fields = remap_param_fields(original_param_fields, field_mapping)
         for old_param_id, fields in remapped_param_fields.items():
             new_param_id = param_id_mapping.get(old_param_id, old_param_id)
             new_param_fields[new_param_id] = fields
 
-    # Prepare updated dashcards
-    updated_dashcards = []
-    for dashcard in original_dashboard.get("dashcards", []):
-        dashcard_copy = deepcopy(dashcard)
-        old_card_id = dashcard_copy.get("card_id")
+    # 8) Clean and transform dashcards — assign unique negative IDs
+    updated_dashcards: List[Dict[str, Any]] = []
+    next_neg_dc = -1000  # keep separate space from tab IDs
+    for dashcard in original_dashboard.get("dashcards", []) or []:
+        dc = deepcopy(dashcard)
+
+        # Map to new card ids
+        old_card_id = dc.get("card_id")
         if old_card_id and old_card_id in card_id_mapping:
-            dashcard_copy["card_id"] = card_id_mapping[old_card_id]
-        # Update dashboard_tab_id to new tab ID
-        old_tab_id = dashcard_copy.get("dashboard_tab_id")
+            dc["card_id"] = card_id_mapping[old_card_id]
+
+        # Map to new tab id (fallback to first tab if any)
+        old_tab_id = dc.get("dashboard_tab_id")
         if old_tab_id and old_tab_id in tab_id_mapping:
-            dashcard_copy["dashboard_tab_id"] = tab_id_mapping[old_tab_id]
-        # Remap parameter_mappings: update parameter_id, card_id, and targets
-        pm_copy = remap_parameter_mappings(
-            dashcard_copy.get("parameter_mappings", []), field_mapping
-        )
+            dc["dashboard_tab_id"] = tab_id_mapping[old_tab_id]
+        elif assigned_tabs:
+            dc["dashboard_tab_id"] = assigned_tabs[0]["id"]
+
+        # Remap parameter mappings and pm.card_id
+        pm_copy = remap_parameter_mappings(dc.get("parameter_mappings", []), field_mapping)
         for pm in pm_copy:
             old_param_id = pm.get("parameter_id")
-            new_param_id = param_id_mapping.get(old_param_id, old_param_id)
-            pm["parameter_id"] = new_param_id
-            # Update card_id in parameter_mapping to the new card_id
+            pm["parameter_id"] = param_id_mapping.get(old_param_id, old_param_id)
             old_pm_card_id = pm.get("card_id")
             if old_pm_card_id and old_pm_card_id in card_id_mapping:
                 pm["card_id"] = card_id_mapping[old_pm_card_id]
-        dashcard_copy["parameter_mappings"] = pm_copy
-        updated_dashcards.append(dashcard_copy)
+        dc["parameter_mappings"] = pm_copy
 
-    # 7) Update dashboard with dashcards, parameters, param_fields, and tabs
-    update_payload = {
+        # Assign a unique negative ID for the new dashcard
+        dc["id"] = next_neg_dc
+        next_neg_dc -= 1
+
+        # Drop None values and allowlist keys
+        dc_clean = _clean_dashcard_for_update(dc)
+        updated_dashcards.append(dc_clean)
+
+    # 9) Final PUT with dashcards, parameters, and optional param_fields
+    update_payload: Dict[str, Any] = {
         "dashcards": updated_dashcards,
         "parameters": new_parameters,
     }
     if new_param_fields:
         update_payload["param_fields"] = new_param_fields
-    if new_tabs:
-        update_payload["tabs"] = new_tabs
 
     client.update_dashboard(new_dashboard["id"], update_payload)
 
-    print(f"[green]Created new dashboard with {len(updated_dashcards)} cards")
+    print(f"[green]Created new dashboard with {len(updated_dashcards)} cards and {len(assigned_tabs)} tabs")
     return new_dashboard
